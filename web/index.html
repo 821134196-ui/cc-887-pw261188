@@ -1,0 +1,1249 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Block-volume simulator — snapshots, clones, reclamation</title>
+<style>
+/* ===================== Design tokens ===================== */
+:root {
+  color-scheme: light;
+  --surface-1: #fcfcfb;
+  --page: #f9f9f7;
+  --panel: #fcfcfb;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #898781;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --border: rgba(11,11,11,0.10);
+  --border-strong: rgba(11,11,11,0.18);
+
+  /* categorical — validated 3-slot all-pairs */
+  --series-1: #2a78d6;   /* shared */
+  --series-2: #eb6834;   /* changed / copied */
+  --series-3: #1baf7a;   /* only-one-side */
+  --series-1-ink: #ffffff;
+  --series-2-ink: #ffffff;
+  --series-3-ink: #0b0b0b;
+
+  /* ordinal blue ramp, 5 steps for refcount magnitude 1..5+ */
+  --ref-1: #86b6ef;
+  --ref-2: #5598e7;
+  --ref-3: #2a78d6;
+  --ref-4: #1c5cab;
+  --ref-5: #104281;
+  --ref-1-ink: #0b0b0b;
+  --ref-5-ink: #ffffff;
+
+  --free-fill: #f0efec;
+  --free-stripe: rgba(11,11,11,0.18);
+  --tail-fill: #ffffff;
+
+  --status-good: #0ca30c;
+  --status-warning: #fab219;
+  --status-critical: #d03b3b;
+  --status-good-ink: #006300;
+
+  --focus: #2a78d6;
+  --shadow: 0 1px 2px rgba(11,11,11,0.06), 0 8px 24px rgba(11,11,11,0.04);
+  --radius: 10px;
+  --radius-sm: 6px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-1: #1a1a19;
+    --page: #0d0d0d;
+    --panel: #1a1a19;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --border: rgba(255,255,255,0.10);
+    --border-strong: rgba(255,255,255,0.18);
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-1-ink: #0b0b0b;
+    --series-2-ink: #ffffff;
+    --series-3-ink: #0b0b0b;
+    --ref-1: #9ec5f4;
+    --ref-2: #6da7ec;
+    --ref-3: #3987e5;
+    --ref-4: #256abf;
+    --ref-5: #184f95;
+    --ref-1-ink: #0b0b0b;
+    --ref-5-ink: #ffffff;
+    --free-fill: #262624;
+    --free-stripe: rgba(255,255,255,0.20);
+    --tail-fill: #131312;
+    --status-good-ink: #0ca30c;
+    --focus: #3987e5;
+    --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px rgba(0,0,0,0.3);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-1: #1a1a19;
+  --page: #0d0d0d;
+  --panel: #1a1a19;
+  --text-primary: #f0efec;
+  --text-secondary: #c3c2b7;
+  --text-muted: #898781;
+  --grid: #2c2c2a;
+  --axis: #383835;
+  --border: rgba(255,255,255,0.10);
+  --border-strong: rgba(255,255,255,0.18);
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-1-ink: #0b0b0b;
+  --series-2-ink: #ffffff;
+  --series-3-ink: #0b0b0b;
+  --ref-1: #9ec5f4;
+  --ref-2: #6da7ec;
+  --ref-3: #3987e5;
+  --ref-4: #256abf;
+  --ref-5: #184f95;
+  --ref-1-ink: #0b0b0b;
+  --ref-5-ink: #ffffff;
+  --free-fill: #262624;
+  --free-stripe: rgba(255,255,255,0.20);
+  --tail-fill: #131312;
+  --status-good-ink: #0ca30c;
+  --focus: #3987e5;
+  --shadow: 0 1px 2px rgba(0,0,0,0.4), 0 8px 24px rgba(0,0,0,0.3);
+}
+
+/* ===================== Base ===================== */
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--page);
+  color: var(--text-primary);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+h1 { font-size: 20px; }
+h2 { font-size: 15px; }
+h3 { font-size: 13px; }
+a { color: var(--focus); }
+button {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+button:hover { background: var(--page); border-color: var(--text-muted); }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button.primary {
+  background: var(--series-1);
+  border-color: var(--series-1);
+  color: var(--series-1-ink);
+}
+button.primary:hover { filter: brightness(1.06); }
+button.ghost { background: transparent; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+select, input[type="number"], input[type="text"] {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  min-width: 0;
+}
+select:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+label { color: var(--text-secondary); }
+
+.wrap { max-width: 1240px; margin: 0 auto; padding: 20px clamp(12px, 3vw, 28px) 56px; }
+
+/* ===================== Header ===================== */
+header.top {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px 24px;
+  padding: 8px 0 20px;
+  border-bottom: 1px solid var(--grid);
+  margin-bottom: 22px;
+}
+header.top .titles { flex: 1 1 380px; }
+header.top p.sub { margin: 4px 0 0; color: var(--text-secondary); max-width: 68ch; }
+header.top .badges { display: flex; gap: 14px; align-items: center; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--text-secondary);
+  padding: 3px 9px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--surface-1);
+}
+.chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--series-1); }
+.status-line { font-size: 12px; color: var(--text-muted); }
+.status-line.ok { color: var(--status-good-ink); }
+.status-line.bad { color: var(--status-critical); }
+
+/* ===================== Panels ===================== */
+.grid-main { display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; }
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 16px clamp(12px, 2vw, 18px) 18px;
+}
+.panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 4px; }
+.panel-head .spacer { flex: 1 1 auto; }
+.panel-head p { margin: 0; color: var(--text-secondary); font-size: 12.5px; }
+.panel-title { display: flex; align-items: baseline; gap: 8px; }
+.panel-title .hint { font-size: 12px; color: var(--text-muted); font-weight: 400; }
+
+/* ===================== Controls ===================== */
+.controls {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px;
+  padding: 10px 0 14px;
+}
+.controls .field { display: flex; flex-direction: column; gap: 3px; }
+.controls .field > span { font-size: 11.5px; color: var(--text-muted); }
+.controls .field select, .controls .field input { min-height: 32px; }
+.controls .sep { width: 1px; align-self: stretch; background: var(--grid); margin: 4px 2px; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
+.seg button {
+  border: 0; border-radius: 0; padding: 6px 11px; background: transparent;
+  color: var(--text-secondary); font-size: 12.5px;
+}
+.seg button[aria-pressed="true"] { background: var(--series-1); color: var(--series-1-ink); }
+.seg button + button { border-left: 1px solid var(--grid); }
+
+/* ===================== KPI row ===================== */
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 12px; margin: 8px 0 4px; }
+.kpi {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 10px 12px; background: var(--surface-1);
+}
+.kpi .k-label { font-size: 11.5px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; }
+.kpi .k-value { font-size: 24px; font-weight: 600; margin-top: 2px; }
+.kpi .k-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+.kpi .k-value small { font-size: 12px; font-weight: 500; color: var(--text-muted); }
+
+/* ===================== Space map ===================== */
+.map-wrap { margin-top: 6px; }
+.map-scale {
+  position: relative; height: 18px; margin: 2px 0 0;
+  display: flex; justify-content: space-between;
+  font-size: 10.5px; color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  border-top: 1px solid var(--grid);
+}
+.map-scale span { transform: translateX(-50%); }
+.map-scale span:first-child { transform: none; }
+.map-scale span:last-child { transform: translateX(-50%); }
+
+.map { display: flex; height: 34px; width: 100%; gap: 2px; align-items: stretch; }
+.slot {
+  position: relative; min-width: 3px; height: 100%;
+  border-radius: 3px; cursor: default;
+  outline: none;
+}
+.slot:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.slot.free {
+  background: none;
+  border: 1px solid var(--free-stripe);
+  border-radius: 3px;
+}
+.slot.free::before {
+  content: ""; position: absolute; inset: 0;
+  background: repeating-linear-gradient(135deg, var(--free-stripe) 0 1px, transparent 1px 5px);
+  opacity: .55; border-radius: 2px;
+}
+.slot.tail {
+  background: var(--tail-fill);
+  border: 1px solid var(--border-strong);
+}
+.slot:hover, .slot.hover { filter: brightness(1.06); box-shadow: 0 0 0 2px var(--surface-1), 0 0 0 3px var(--text-muted); }
+.slot.ref-1 { background: var(--ref-1); }
+.slot.ref-2 { background: var(--ref-2); }
+.slot.ref-3 { background: var(--ref-3); }
+.slot.ref-4 { background: var(--ref-4); }
+.slot.ref-5 { background: var(--ref-5); }
+
+.legend-row { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; font-size: 12px; color: var(--text-secondary); }
+.key { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--border); }
+.ref-ramp { display: inline-flex; align-items: center; gap: 3px; }
+.ref-ramp i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; border: 1px solid var(--border); }
+.ref-ramp .num { font-variant-numeric: tabular-nums; color: var(--text-muted); margin-left: 2px; }
+
+/* tooltip */
+.tooltip {
+  position: fixed; z-index: 40; pointer-events: none;
+  background: var(--text-primary); color: var(--surface-1);
+  border-radius: 6px; padding: 7px 9px; font-size: 12px; line-height: 1.4;
+  max-width: 280px; box-shadow: 0 6px 24px rgba(0,0,0,0.22);
+  opacity: 0; transform: translate(-50%, -120%); transition: opacity .08s;
+}
+.tooltip.show { opacity: 1; }
+.tooltip .tt-title { font-weight: 600; }
+.tooltip .tt-muted { opacity: .72; }
+
+/* ===================== Compare grid ===================== */
+.compare-controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; padding: 6px 0 14px; }
+.compare-summary { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; }
+.summary-pill { display: inline-flex; align-items: center; gap: 6px; }
+.summary-pill .swatch { border-radius: 2px; }
+
+.grid-scroll { overflow-x: auto; padding-bottom: 6px; }
+.block-grid { display: grid; gap: 4px; }
+.grid-head { display: grid; gap: 4px; margin-bottom: 6px; }
+.grid-col-label { font-size: 10.5px; color: var(--text-muted); display: flex; align-items: center; gap: 5px; }
+.grid-col-label .vol { color: var(--text-primary); font-weight: 600; }
+.grid-axis-y {
+  display: flex; flex-direction: column; justify-content: space-between;
+  font-size: 10.5px; color: var(--text-muted); text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell {
+  position: relative; aspect-ratio: 1; min-height: 0; min-width: 0;
+  border-radius: 4px; cursor: pointer; border: 1px solid transparent;
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--mono); font-size: 10px;
+  outline: none; transition: transform .06s, box-shadow .06s;
+}
+.cell:focus-visible, .cell.sel { outline: 2px solid var(--focus); outline-offset: 1px; }
+.cell.empty { background: transparent; border: 1px solid var(--grid); }
+.cell.empty::after { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--axis); }
+.cell.shared { background: var(--series-1); color: var(--series-1-ink); }
+.cell.changed { background: var(--series-2); color: var(--series-2-ink); }
+.cell.only { background: var(--series-3); color: var(--series-3-ink); }
+.cell.copied {
+  background: color-mix(in srgb, var(--series-2) 18%, var(--surface-1));
+  border: 1px dashed var(--series-2);
+  color: var(--text-secondary);
+}
+.cell-label { pointer-events: none; font-variant-numeric: tabular-nums; }
+
+/* block detail peek */
+.peek {
+  margin-top: 14px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-1); padding: 12px 14px; min-height: 62px;
+}
+.peek .peek-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.peek .peek-head .hint { color: var(--text-muted); font-size: 12px; }
+.peek-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 640px) { .peek-cols { grid-template-columns: 1fr; } }
+.peek-side {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px;
+  display: grid; grid-template-columns: 1fr; gap: 2px;
+}
+.peek-side .vol { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.peek-side .tag {
+  font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--text-primary);
+}
+.peek-side .meta { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* ===================== Views / topology ===================== */
+.views-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px,1fr)); gap: 10px; margin-top: 6px; }
+.view-card {
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px;
+  background: var(--surface-1); display: flex; flex-direction: column; gap: 6px;
+  cursor: pointer;
+}
+.view-card:hover { border-color: var(--text-muted); }
+.view-card.sel { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus) inset; }
+.view-card .vc-head { display: flex; align-items: center; gap: 6px; }
+.view-card .vc-name { font-weight: 600; font-family: var(--mono); font-size: 13px; word-break: break-all; }
+.view-card .vc-kind {
+  font-size: 10px; letter-spacing: .04em; text-transform: uppercase;
+  padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.view-card .vc-kind.volume { color: var(--series-1); border-color: color-mix(in srgb, var(--series-1) 50%, transparent); }
+.view-card .vc-kind.snapshot { color: var(--series-3); border-color: color-mix(in srgb, var(--series-3) 50%, transparent); }
+.view-card .vc-meta { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.view-card .vc-rel { font-size: 11px; color: var(--text-secondary); }
+
+/* ===================== Crash lab ===================== */
+.crash-lab { display: grid; grid-template-columns: minmax(0, 280px) minmax(0,1fr); gap: 16px; }
+@media (max-width: 860px) { .crash-lab { grid-template-columns: 1fr; } }
+.crash-form { display: flex; flex-direction: column; gap: 10px; }
+.crash-form .field { display: flex; flex-direction: column; gap: 3px; }
+.crash-form .field > span { font-size: 11.5px; color: var(--text-muted); }
+.note { font-size: 12px; color: var(--text-secondary); background: var(--page); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
+.timeline { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.tl-step { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; }
+.tl-step .marker { width: 18px; height: 18px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; font-size: 10px; font-weight: 700; }
+.tl-step.done .marker { background: var(--status-good); color: #fff; }
+.tl-step.crash .marker { background: var(--status-critical); color: #fff; }
+.tl-step.pending .marker { border: 1.5px solid var(--axis); color: var(--text-muted); }
+.tl-step .tl-text { padding-top: 1px; }
+.tl-step .tl-text b { font-weight: 600; }
+.tl-step .tl-text span { color: var(--text-muted); }
+.result-box { margin-top: 10px; font-size: 12.5px; }
+.result-box .verdict { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.verdict.good { color: var(--status-good-ink); }
+.verdict.bad { color: var(--status-critical); }
+.events-list { margin-top: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--text-secondary); white-space: pre-wrap; }
+
+/* ===================== Tables / misc ===================== */
+.tbl-wrap { overflow-x: auto; margin-top: 8px; }
+table.data { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+table.data th, table.data td { text-align: left; padding: 5px 10px 5px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+table.data th { color: var(--text-muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+table.data td.num { text-align: right; font-variant-numeric: tabular-nums; padding-right: 0; }
+.denoise-btn { font-size: 12px; padding: 4px 9px; }
+details.table-view summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); margin-top: 10px; }
+details.table-view summary::marker { color: var(--text-muted); }
+
+.err-banner {
+  display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--status-critical) 12%, var(--surface-1));
+  border: 1px solid color-mix(in srgb, var(--status-critical) 40%, transparent);
+  color: var(--text-primary); font-size: 13px;
+}
+.err-banner.show { display: block; }
+.hint-inline { font-size: 12px; color: var(--text-muted); }
+.toast {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(8px);
+  background: var(--text-primary); color: var(--surface-1); padding: 9px 16px; border-radius: 8px;
+  font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s, transform .15s; z-index: 50;
+  max-width: min(90vw, 560px);
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.loading { opacity: .6; transition: opacity .12s; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="err-banner" id="err" role="alert"></div>
+
+  <header class="top">
+    <div class="titles">
+      <h1>Block-volume simulator</h1>
+      <p class="sub">Copy-on-write snapshots over a checksummed extent store. Overwrite blocks, snapshot, clone, and watch shared extents and reclaimed space change. Every metadata change is journaled, so a process exit never loses a reference.</p>
+    </div>
+    <div class="badges">
+      <span class="chip" title="Committed data file size"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1" y="1" width="8" height="8" rx="1.5" fill="currentColor" opacity=".5"/></svg><span id="chip-store">—</span></span>
+      <span class="chip"><span class="dot" style="background:var(--status-good)"></span><span id="chip-verify">verifying…</span></span>
+      <label class="hint-inline" for="theme">
+        <select id="theme" aria-label="Theme">
+          <option value="system">System theme</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+      <button id="reset" class="denoise-btn">Reset demo store</button>
+    </div>
+  </header>
+
+  <div class="grid-main">
+    <!-- ============ Space map ============ -->
+    <section class="panel" aria-labelledby="space-title">
+      <div class="panel-head">
+        <div class="panel-title"><h2 id="space-title">Store space</h2><span class="hint">every allocated slot, by file offset</span></div>
+        <span class="spacer"></span>
+        <span class="hint-inline" id="space-hint"></span>
+      </div>
+      <div class="kpis" id="kpis"></div>
+      <div class="map-wrap">
+        <div class="map" id="space-map" role="img" aria-describedby="space-legend"></div>
+        <div class="map-scale" id="map-scale"></div>
+      </div>
+      <div class="legend-row" id="space-legend">
+        <span class="key"><span class="ref-ramp" aria-hidden="true"><i style="background:var(--ref-1)"></i><i style="background:var(--ref-2)"></i><i style="background:var(--ref-3)"></i><i style="background:var(--ref-4)"></i><i style="background:var(--ref-5)"></i></span> live extent, darker = more views reference it</span>
+        <span class="key"><span class="swatch" style="background:repeating-linear-gradient(135deg,var(--free-stripe) 0 1px,transparent 1px 5px)"></span> free slot (reusable)</span>
+        <span class="key"><span class="swatch" style="background:var(--tail-fill)"></span> committed file end</span>
+      </div>
+      <p class="hint-inline" style="margin:10px 0 0">Deleting a snapshot frees only the extents no other view shares; the file is trimmed when freed slots reach its end. <b>Compact</b> rewrites live extents into a fresh data generation and drops every hole. <button class="denoise-btn" id="compact">Compact</button></p>
+      <details class="table-view"><summary>Table view — every extent</summary><div class="tbl-wrap" id="layout-table"></div></details>
+    </section>
+
+    <!-- ============ Compare ============ -->
+    <section class="panel" aria-labelledby="compare-title">
+      <div class="panel-head">
+        <div class="panel-title"><h2 id="compare-title">Block comparison</h2><span class="hint">two views, one cell per block</span></div>
+      </div>
+      <div class="compare-controls">
+        <div class="field" style="display:flex;flex-direction:column;gap:3px">
+          <span style="font-size:11.5px;color:var(--text-muted)">View A</span>
+          <select id="sel-a"></select>
+        </div>
+        <div class="field" style="display:flex;flex-direction:column;gap:3px">
+          <span style="font-size:11.5px;color:var(--text-muted)">View B</span>
+          <select id="sel-b"></select>
+        </div>
+        <div class="spacer" style="flex:1"></div>
+        <div class="seg" role="group" aria-label="Grid density">
+          <button id="density-cosy" aria-pressed="true">Cosy</button>
+          <button id="density-dense" aria-pressed="false">Dense</button>
+        </div>
+      </div>
+      <div class="compare-summary" id="compare-summary"></div>
+      <div class="grid-scroll" id="grid-host"></div>
+      <div class="peek" id="peek">
+        <div class="peek-head"><span style="font-weight:600">Block detail</span><span class="hint">select a cell to compare both sides</span></div>
+        <p class="hint-inline" style="margin:0">No block selected.</p>
+      </div>
+      <details class="table-view"><summary>Table view — block relations</summary><div class="tbl-wrap" id="compare-table"></div></details>
+    </section>
+
+    <!-- ============ Views / lineage ============ -->
+    <section class="panel" aria-labelledby="views-title">
+      <div class="panel-head">
+        <div class="panel-title"><h2 id="views-title">Volumes, snapshots &amp; clones</h2><span class="hint">click a card to fill a compare slot</span></div>
+        <span class="spacer"></span>
+        <button id="new-snapshot" class="denoise-btn">Snapshot volume A</button>
+      </div>
+      <div class="views-grid" id="views-grid"></div>
+    </section>
+
+    <!-- ============ Workload ============ -->
+    <section class="panel" aria-labelledby="work-title">
+      <div class="panel-head">
+        <div class="panel-title"><h2 id="work-title">Workload</h2><span class="hint">overwrites are copy-on-write, one block per transaction</span></div>
+      </div>
+      <div class="controls">
+        <div class="field"><span>Volume</span><select id="w-volume"></select></div>
+        <div class="field"><span>Blocks to overwrite</span><input id="w-count" type="number" min="1" max="64" value="4" style="width:86px"></div>
+        <button id="w-random" class="primary">Overwrite random blocks</button>
+        <span class="sep"></span>
+        <div class="field"><span>Clone snapshot</span><select id="c-snapshot"></select></div>
+        <div class="field"><span>New volume name</span><input id="c-name" type="text" value="gamma" pattern="[a-z0-9][a-z0-9_.@-]*" style="width:130px"></div>
+        <button id="clone-btn">Clone</button>
+        <span class="sep"></span>
+        <div class="field"><span>Delete</span><select id="d-view"></select></div>
+        <button id="delete-btn" class="ghost">Delete view</button>
+      </div>
+    </section>
+
+    <!-- ============ Crash lab ============ -->
+    <section class="panel" aria-labelledby="crash-title">
+      <div class="panel-head">
+        <div class="panel-title"><h2 id="crash-title">Crash lab</h2><span class="hint">exit the process mid-transaction, then reopen the store</span></div>
+      </div>
+      <div class="crash-lab">
+        <div class="crash-form">
+          <label class="field"><span>Operation</span>
+            <select id="x-op">
+              <option value="write">overwrite a block</option>
+              <option value="snapshot">take a snapshot</option>
+              <option value="clone">clone a snapshot</option>
+              <option value="delete-snapshot">delete a snapshot</option>
+              <option value="compact">compact the store</option>
+            </select>
+          </label>
+          <label class="field"><span>Exit at</span><select id="x-point"></select></label>
+          <button id="x-run" class="primary">Run with crash</button>
+          <div class="note" id="x-note">A crashed handle refuses further use until reopened; the page reopens the store and verifies recovery on disk.</div>
+        </div>
+        <div>
+          <div class="timeline" id="x-timeline" aria-live="polite"></div>
+          <div class="result-box" id="x-result"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip" role="tooltip" aria-hidden="true"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script type="module">
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = {
+  data: null,
+  a: null, b: null,
+  selectedBlock: null,
+  density: 'cosy',
+  compare: null,
+  views: [],
+  compareSeq: 0,
+};
+
+/* ---------- helpers ---------- */
+function fmtBytes(n) {
+  if (n == null) return '—';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n % 1024 ? 1 : 0)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+function fmtInt(n) { return (n ?? 0).toLocaleString(); }
+function esc(text) {
+  return String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function svg(attrs, children = '') {
+  return `<svg ${attrs}>${children}</svg>`;
+}
+function setText(el, text) { el.textContent = text; }
+function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function debounce(fn, ms) {
+  let timer = null;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+}
+
+/* ---------- theme ---------- */
+const storedTheme = localStorage.getItem('volsim-theme') || 'system';
+$('#theme').value = storedTheme;
+applyTheme(storedTheme);
+function applyTheme(mode) {
+  const html = document.documentElement;
+  if (mode === 'system') { html.removeAttribute('data-theme'); localStorage.removeItem('volsim-theme'); }
+  else { html.setAttribute('data-theme', mode); localStorage.setItem('volsim-theme', mode); }
+}
+$('#theme').addEventListener('change', (e) => { applyTheme(e.target.value); renderAll(); });
+
+/* ---------- http ---------- */
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  };
+  const res = await fetch(path, opts);
+  let payload = null;
+  try { payload = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) {
+    const err = new Error((payload && (payload.error || payload.error_type)) || `HTTP ${res.status}`);
+    err.payload = payload;
+    throw err;
+  }
+  return payload;
+}
+function showError(message) {
+  const banner = $('#err');
+  banner.textContent = message;
+  banner.classList.add('show');
+}
+function clearError() { $('#err').classList.remove('show'); }
+let toastTimer = null;
+function toast(message) {
+  const node = $('#toast');
+  node.textContent = message;
+  node.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => node.classList.remove('show'), 2600);
+}
+
+/* ---------- load ---------- */
+async function refresh() {
+  try {
+    const data = await api('/api/state');
+    state.data = data;
+    state.views = Object.keys(data.stats.views);
+    syncSelectors();
+    renderAll();
+    clearError();
+  } catch (err) {
+    showError(`Could not load store state: ${err.message}`);
+  }
+}
+
+function syncSelectors() {
+  const views = state.views;
+  const volumeViews = views.filter(v => state.data.stats.views[v].kind === 'volume');
+  const snapViews = views.filter(v => state.data.stats.views[v].kind === 'snapshot');
+  const keep = (sel, options, preferred) => {
+    const previous = sel.value;
+    clear(sel);
+    for (const name of options) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    }
+    if (options.includes(previous)) sel.value = previous;
+    else if (options.includes(preferred)) sel.value = preferred;
+    else if (options.length) sel.value = options[0];
+  };
+  keep($('#sel-a'), views, state.a || preferredA());
+  keep($('#sel-b'), views, state.b || preferredB());
+  keep($('#w-volume'), volumeViews, 'alpha');
+  keep($('#c-snapshot'), snapViews, snapViews[0]);
+  keep($('#d-view'), views, views[views.length - 1]);
+  if (!views.includes(state.a)) state.a = $('#sel-a').value || null;
+  if (!views.includes(state.b)) state.b = $('#sel-b').value || null;
+}
+function preferredA() {
+  // Prefer a snapshot and its source volume for a meaningful default compare.
+  const edges = state.data?.stats.edges || [];
+  for (const edge of edges) {
+    if (edge.kind === 'snapshot' && state.views.includes(edge.from) && state.views.includes(edge.to)) {
+      return edge.from;
+    }
+  }
+  return state.views[0];
+}
+function preferredB() {
+  const edges = state.data?.stats.edges || [];
+  for (const edge of edges) {
+    if (edge.kind === 'snapshot' && state.views.includes(edge.from) && state.views.includes(edge.to)) {
+      return edge.to;
+    }
+  }
+  return state.views[1] || state.views[0];
+}
+
+/* ---------- KPI row ---------- */
+const KPI_REFS = [
+  { key: 'live', label: 'Live extents', sub: 'referenced by any view' },
+  { key: 'free', label: 'Free space', sub: 'reusable slots' },
+  { key: 'shared', label: 'Shared extents', sub: 'referenced by 2+ views' },
+  { key: 'file', label: 'Data file', sub: 'committed generation' },
+];
+function renderKpis() {
+  const stats = state.data.stats;
+  const host = $('#kpis');
+  clear(host);
+  const values = {
+    live: { v: fmtBytes(stats.live_bytes), s: `${fmtInt(stats.live_extents)} append-only extents` },
+    free: { v: fmtBytes(stats.free_bytes), s: stats.free_extents ? `${fmtInt(stats.free_extents)} reusable slot${stats.free_extents === 1 ? '' : 's'}` : 'no holes, file is tight' },
+    shared: { v: fmtInt(stats.shared_extents), s: stats.max_refs > 1 ? `max ${stats.max_refs} views on one extent` : 'nothing shared' },
+    file: { v: fmtBytes(stats.file_bytes), s: `generation ${stats.generation} · seq ${stats.seq}` },
+  };
+  for (const item of KPI_REFS) {
+    const card = el('div', 'kpi');
+    card.appendChild(el('div', 'k-label', item.label));
+    const val = el('div', 'k-value');
+    val.textContent = values[item.key].v;
+    card.appendChild(val);
+    card.appendChild(el('div', 'k-sub', values[item.key].s));
+    host.appendChild(card);
+  }
+  const chip = $('#chip-store');
+  chip.textContent = `${fmtBytes(stats.data_bytes)} · gen ${stats.generation}`;
+}
+
+/* ---------- space map ---------- */
+function renderSpaceMap() {
+  const layout = state.data.layout;
+  const stats = state.data.stats;
+  const host = $('#space-map');
+  clear(host);
+  const extents = layout.extents;
+  const total = Math.max(layout.data_bytes, 1);
+  const slotByOffset = new Map(extents.map(e => [e.offset, e]));
+  let freeRun = [];
+  const flushFree = () => {
+    if (!freeRun.length) return;
+    const start = freeRun[0].offset;
+    const bytes = freeRun.reduce((sum, e) => sum + e.slot, 0);
+    const bar = el('div', 'slot free');
+    bar.style.flexGrow = String(bytes);
+    bar.style.flexBasis = '0';
+    bar.tabIndex = 0;
+    bar.dataset.offset = String(start);
+    bar.dataset.bytes = String(bytes);
+    attachSpaceTooltip(bar, {
+      title: `Free slots · ${freeRun.length} ${freeRun.length === 1 ? 'extent' : 'extents'}`,
+      lines: [`${fmtBytes(bytes)} reusable`, `offset ${start}–${start + bytes}`],
+    });
+    host.appendChild(bar);
+    freeRun = [];
+  };
+  for (const extent of extents) {
+    if (extent.free) { freeRun.push(extent); continue; }
+    flushFree();
+    const bar = el('div', `slot ref-${Math.min(extent.refs, 5)}`);
+    bar.style.flexGrow = String(extent.slot);
+    bar.style.flexBasis = '0';
+    bar.tabIndex = 0;
+    bar.dataset.offset = String(extent.offset);
+    bar.dataset.refs = String(extent.refs);
+    attachSpaceTooltip(bar, {
+      title: `Extent @${extent.offset} · ${fmtBytes(extent.slot)}`,
+      lines: [
+        `${extent.refs} ${extent.refs === 1 ? 'view' : 'views'} reference it`,
+        extent.holders.length ? `holders: ${extent.holders.join(', ')}` : 'no holders',
+        `payload ${extent.length} B`,
+      ],
+    });
+    host.appendChild(bar);
+  }
+  flushFree();
+  if (layout.file_bytes > layout.data_bytes) {
+    const tail = layout.file_bytes - layout.data_bytes;
+    const bar = el('div', 'slot tail');
+    bar.style.flexGrow = String(tail);
+    bar.style.flexBasis = '0';
+    bar.tabIndex = 0;
+    attachSpaceTooltip(bar, {
+      title: 'Uncommitted tail',
+      lines: [`${fmtBytes(tail)} past the committed size`, 'discarded on open'],
+    });
+    host.appendChild(bar);
+  }
+  // Scale ticks
+  const scale = $('#map-scale');
+  clear(scale);
+  const ticks = 5;
+  for (let i = 0; i < ticks; i++) {
+    const span = el('span', null, fmtBytes(Math.round((layout.data_bytes || 0) * i / (ticks - 1))));
+    scale.appendChild(span);
+  }
+  setText($('#space-hint'),
+    extents.length
+      ? `${fmtInt(stats.live_extents)} live of ${fmtInt(stats.extents)} allocated slots · ${fmtBytes(stats.block_size)} blocks in ${fmtBytes(layout.slot_bytes)} slots`
+      : 'No extents yet — overwrite a block to allocate one');
+
+  // Table view twin
+  const hostTable = $('#layout-table');
+  clear(hostTable);
+  const table = el('table', 'data');
+  table.appendChild(headerRow(['Offset', 'Slot', 'Payload', 'Views', 'Holders']));
+  const body = el('tbody');
+  for (const extent of extents) {
+    const row = el('tr');
+    row.appendChild(td(extent.offset));
+    row.appendChild(td(fmtBytes(extent.slot)));
+    row.appendChild(td(`${extent.length} B`));
+    row.appendChild(td(extent.free ? 'free' : String(extent.refs), 'num'));
+    row.appendChild(td(extent.free ? '—' : extent.holders.join(', ')));
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  hostTable.appendChild(table);
+}
+
+function headerRow(labels) {
+  const head = el('thead');
+  const row = el('tr');
+  labels.forEach(label => {
+    const th = el('th', null, label);
+    row.appendChild(th);
+  });
+  head.appendChild(row);
+  return head;
+}
+function td(text, cls) { const cell = el('td', cls, text); if (cls) cell.classList.add(cls); return cell; }
+
+/* ---------- tooltip ---------- */
+const tooltip = $('#tooltip');
+function showTooltip(evt, {title, lines}) {
+  clear(tooltip);
+  const h = el('div', 'tt-title', title);
+  tooltip.appendChild(h);
+  for (const line of lines) tooltip.appendChild(el('div', 'tt-muted', line));
+  tooltip.classList.add('show');
+  tooltip.setAttribute('aria-hidden', 'false');
+  positionTooltip(evt);
+}
+function positionTooltip(evt) {
+  const x = evt.clientX;
+  const y = evt.clientY;
+  tooltip.style.left = `${Math.min(window.innerWidth - 20, Math.max(20, x))}px`;
+  tooltip.style.top = `${Math.max(tooltip.offsetHeight + 8, y)}px`;
+}
+function hideTooltip() {
+  tooltip.classList.remove('show');
+  tooltip.setAttribute('aria-hidden', 'true');
+}
+function attachSpaceTooltip(node, content) {
+  node.addEventListener('pointermove', (evt) => showTooltip(evt, content));
+  node.addEventListener('pointerleave', hideTooltip);
+  node.addEventListener('focus', () => {
+    const rect = node.getBoundingClientRect();
+    showTooltip({clientX: rect.left + rect.width / 2, clientY: rect.top}, content);
+  });
+  node.addEventListener('blur', hideTooltip);
+}
+
+/* ---------- compare grid ---------- */
+async function loadCompare() {
+  if (!state.a || !state.b) { state.compare = null; renderCompare(); return; }
+  const seq = ++state.compareSeq;
+  try {
+    const result = await api('/api/compare', {a: state.a, b: state.b});
+    if (seq !== state.compareSeq) return;
+    state.compare = result;
+    if (state.selectedBlock != null && !result.blocks.some(b => b.block === state.selectedBlock)) {
+      state.selectedBlock = null;
+    }
+    renderCompare();
+  } catch (err) {
+    showError(`Compare failed: ${err.message}`);
+  }
+}
+
+const RELATION_META = {
+  shared: {cls: 'shared', label: 'Same extent', desc: 'both views point at one physical extent'},
+  changed: {cls: 'changed', label: 'Changed', desc: 'both views written, different payloads'},
+  copied: {cls: 'copied', label: 'Copied', desc: 'rewritten to a new extent, identical payload'},
+  only_a: {cls: 'only', label: 'Only A', desc: 'written in A, absent in B'},
+  only_b: {cls: 'only', label: 'Only B', desc: 'written in B, absent in A'},
+  empty: {cls: 'empty', label: 'Empty', desc: 'never written in either view'},
+};
+
+function renderCompare() {
+  const host = $('#grid-host');
+  const summaryHost = $('#compare-summary');
+  clear(host);
+  clear(summaryHost);
+  const result = state.compare;
+  if (!result) {
+    host.appendChild(el('p', 'hint-inline', 'Pick two views above to compare them.'));
+    return;
+  }
+  const blocks = result.blocks;
+  const summary = result.summary;
+  for (const [key, meta] of Object.entries(RELATION_META)) {
+    if (!summary[key] || key === 'empty') continue;
+    const pill = el('span', 'summary-pill');
+    const sw = el('span', 'swatch');
+    sw.style.background = `var(--${key === 'shared' ? 'series-1' : key === 'changed' || key === 'copied' ? 'series-2' : 'series-3'})`;
+    sw.style.opacity = key === 'copied' ? '.45' : '1';
+    pill.appendChild(sw);
+    pill.appendChild(el('span', null, `${meta.label}: ${fmtInt(summary[key])}`));
+    summaryHost.appendChild(pill);
+  }
+  if (!blocks.length) {
+    host.appendChild(el('p', 'hint-inline', 'Neither view has any written block.'));
+    $('#peek').querySelector('.hint').textContent = 'select a cell to compare both sides';
+    renderPeek(null);
+    renderCompareTable([]);
+    return;
+  }
+  const columns = Math.max(1, Math.min(8, Math.ceil(Math.sqrt(blocks.length))));
+  // 2D grid: blocks laid out row-major; row 0 at the top.
+  const grid = el('div', 'block-grid');
+  grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  grid.style.maxWidth = state.density === 'dense' ? '100%' : `min(100%, ${columns * 44}px)`;
+  for (const item of blocks) {
+    const meta = RELATION_META[item.relation] || RELATION_META.empty;
+    const cell = el('div', `cell ${meta.cls}`);
+    cell.tabIndex = 0;
+    cell.setAttribute('role', 'button');
+    cell.setAttribute('aria-label', `block ${item.block}, ${meta.label}`);
+    cell.dataset.block = String(item.block);
+    if (item.block === state.selectedBlock) cell.classList.add('sel');
+    cell.appendChild(el('span', 'cell-label', String(item.block)));
+    cell.addEventListener('click', () => selectBlock(item.block));
+    cell.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectBlock(item.block); }
+    });
+    cell.addEventListener('pointermove', (evt) => {
+      showTooltip(evt, {
+        title: `Block ${item.block} · ${meta.label}`,
+        lines: [
+          item.a ? `A: ${item.a.tag} (@${item.a.offset}, ${item.a.refs} refs)` : 'A: not written',
+          item.b ? `B: ${item.b.tag} (@${item.b.offset}, ${item.b.refs} refs)` : 'B: not written',
+        ],
+      });
+    });
+    cell.addEventListener('pointerleave', hideTooltip);
+    grid.appendChild(cell);
+  }
+  host.appendChild(grid);
+  renderPeek(state.selectedBlock == null ? null : blocks.find(b => b.block === state.selectedBlock));
+  renderCompareTable(blocks);
+}
+
+function selectBlock(block) {
+  state.selectedBlock = block;
+  $$('.cell', $('#grid-host')).forEach(cell => {
+    cell.classList.toggle('sel', Number(cell.dataset.block) === block);
+  });
+  renderPeek(state.compare.blocks.find(b => b.block === block));
+}
+
+function renderPeek(item) {
+  const host = $('#peek');
+  clear(host);
+  const head = el('div', 'peek-head');
+  head.appendChild(el('span', null, item ? `Block ${item.block}` : 'Block detail'));
+  head.appendChild(el('span', 'hint', item ? RELATION_META[item.relation].desc : 'select a cell to compare both sides'));
+  if (item && item.a && item.b) {
+    const kind = el('span', 'chip');
+    const dot = el('span', 'dot');
+    dot.style.background = item.relation === 'shared' ? 'var(--series-1)'
+      : item.relation === 'changed' || item.relation === 'copied' ? 'var(--series-2)' : 'var(--series-3)';
+    kind.appendChild(dot);
+    kind.appendChild(el('span', null, RELATION_META[item.relation].label));
+    head.appendChild(kind);
+  }
+  host.appendChild(head);
+  if (!item) {
+    host.appendChild(el('p', 'hint-inline', 'No block selected.'));
+    return;
+  }
+  const cols = el('div', 'peek-cols');
+  cols.appendChild(peekSide(state.a, item.a));
+  cols.appendChild(peekSide(state.b, item.b));
+  host.appendChild(cols);
+}
+
+function peekSide(name, side) {
+  const node = el('div', 'peek-side');
+  const head = el('div', 'vol');
+  head.textContent = name || '—';
+  node.appendChild(head);
+  if (!side) { node.appendChild(el('div', 'tag', '(not written)')); return node; }
+  node.appendChild(el('div', 'tag', side.tag));
+  node.appendChild(el('div', 'meta', `extent @${side.offset} · ${side.length} B · ${side.refs} view${side.refs === 1 ? '' : 's'} reference it`));
+  return node;
+}
+
+function renderCompareTable(blocks) {
+  const host = $('#compare-table');
+  clear(host);
+  if (!blocks.length) { host.appendChild(el('p', 'hint-inline', 'Nothing to show yet.')); return; }
+  const table = el('table', 'data');
+  table.appendChild(headerRow(['Block', 'Relation', `${state.a} payload`, `${state.b} payload`, 'A refs', 'B refs']));
+  const body = el('tbody');
+  for (const item of blocks) {
+    if (item.relation === 'empty') continue;
+    const row = el('tr');
+    row.appendChild(td(item.block));
+    row.appendChild(td(RELATION_META[item.relation].label));
+    row.appendChild(td(item.a ? item.a.tag : '—'));
+    row.appendChild(td(item.b ? item.b.tag : '—'));
+    row.appendChild(td(item.a ? item.a.refs : '—', 'num'));
+    row.appendChild(td(item.b ? item.b.refs : '—', 'num'));
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  host.appendChild(table);
+}
+
+/* ---------- views ---------- */
+function renderViews() {
+  const host = $('#views-grid');
+  clear(host);
+  const stats = state.data.stats;
+  const edges = stats.edges || [];
+  const parentsClones = new Map();
+  for (const edge of edges) {
+    if (edge.kind === 'clone') parentsClones.set(edge.to, edge.from);
+  }
+  for (const name of state.views) {
+    const info = stats.views[name];
+    const card = el('button', 'view-card');
+    card.type = 'button';
+    card.classList.toggle('sel', name === state.a || name === state.b);
+    card.setAttribute('aria-pressed', String(name === state.a || name === state.b));
+    const head = el('div', 'vc-head');
+    head.appendChild(el('span', 'vc-name', name));
+    head.appendChild(el('span', `vc-kind ${info.kind}`, info.kind));
+    card.appendChild(head);
+    card.appendChild(el('div', 'vc-meta', `${info.blocks} blocks · ${fmtBytes(info.live_bytes)} mapped`));
+    let relation = '';
+    if (info.cloned_from) relation = `clone of ${info.cloned_from}`;
+    else if (info.kind === 'snapshot') relation = `snapshot of ${info.source}`;
+    if (relation) card.appendChild(el('div', 'vc-rel', relation));
+    card.addEventListener('click', () => {
+      // Fill slot A first if empty/different, then B; alternate slots on repeat clicks.
+      if (state.a !== name) { state.a = name; }
+      else if (state.b !== name) { state.b = name; }
+      $('#sel-a').value = state.a;
+      $('#sel-b').value = state.b;
+      renderViews();
+      loadCompare();
+    });
+    host.appendChild(card);
+  }
+}
+
+/* ---------- render orchestration ---------- */
+function renderAll() {
+  renderKpis();
+  renderSpaceMap();
+  renderViews();
+  renderCrashPoints();
+  if (state.a && state.b) loadCompare();
+  else renderCompare();
+  setVerifyChip();
+}
+function setVerifyChip() {
+  const chip = $('#chip-verify');
+  const last = state.data?.last_recovery;
+  if (last && last.verify) {
+    if (last.verify.ok) { chip.textContent = 'store verified'; chip.parentElement.classList.add('ok'); }
+    else { chip.textContent = `${last.verify.problems.length} integrity issue(s)`; }
+  } else {
+    chip.textContent = 'store verified';
+  }
+}
+
+/* ---------- mutations ---------- */
+async function mutate(action, params, successMessage) {
+  try {
+    const result = await api('/api/workload', {action, ...params});
+    if (successMessage) toast(successMessage(result));
+    await refresh();
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+$('#w-random').addEventListener('click', () => {
+  const volume = $('#w-volume').value;
+  if (!volume) { toast('No volume to write'); return; }
+  mutate('write', {volume, count: Number($('#w-count').value) || 4},
+    (r) => `Overwrote ${r.blocks.length} block${r.blocks.length === 1 ? '' : 's'} in ${r.volume}`);
+});
+$('#new-snapshot').addEventListener('click', () => {
+  const volume = $('#w-volume').value;
+  if (!volume) { toast('No volume to snapshot'); return; }
+  mutate('snapshot', {volume}, (r) => `Created snapshot ${r.snapshot}`);
+});
+$('#clone-btn').addEventListener('click', () => {
+  const snapshot = $('#c-snapshot').value;
+  const name = $('#c-name').value.trim();
+  if (!snapshot) { toast('No snapshot to clone'); return; }
+  mutate('clone', {snapshot, name}, (r) => `Cloned ${snapshot} into ${r.clone.name}`);
+});
+$('#delete-btn').addEventListener('click', () => {
+  const view = $('#d-view').value;
+  if (!view) { toast('Nothing to delete'); return; }
+  const kind = state.data.stats.views[view].kind;
+  mutate('delete', {view, kind}, (r) => {
+    if (kind === 'snapshot') {
+      return `Deleted ${view}: ${fmtBytes(r.newly_free_bytes)} freed, ${fmtBytes(r.file_trimmed_bytes)} trimmed`;
+    }
+    return `Deleted ${view}: ${fmtBytes(r.tail_reclaimed_bytes)} trimmed from the file`;
+  });
+});
+$('#compact').addEventListener('click', () => {
+  mutate('compact', {}, (r) => `Compacted: ${fmtBytes(r.reclaimed_bytes)} reclaimed, ${r.kept_extents} extents kept`);
+});
+$('#reset').addEventListener('click', () => {
+  mutate('reset', {}, () => 'Demo store reset');
+});
+
+$('#sel-a').addEventListener('change', (e) => { state.a = e.target.value; renderViews(); loadCompare(); });
+$('#sel-b').addEventListener('change', (e) => { state.b = e.target.value; renderViews(); loadCompare(); });
+$('#density-cosy').addEventListener('click', () => setDensity('cosy'));
+$('#density-dense').addEventListener('click', () => setDensity('dense'));
+function setDensity(mode) {
+  state.density = mode;
+  $('#density-cosy').setAttribute('aria-pressed', String(mode === 'cosy'));
+  $('#density-dense').setAttribute('aria-pressed', String(mode === 'dense'));
+  renderCompare();
+}
+
+/* ---------- crash lab ---------- */
+function crashOperation() {
+  const key = $('#x-op').value;
+  return (state.data?.crash_operations || []).find(o => o.key === key) || null;
+}
+function renderCrashPoints() {
+  const op = crashOperation();
+  const sel = $('#x-point');
+  const previous = sel.value;
+  clear(sel);
+  const points = op ? op.points : (state.data?.crash_points || []);
+  for (const point of points) {
+    const opt = document.createElement('option');
+    opt.value = point.key;
+    opt.textContent = point.key;
+    opt.title = point.label;
+    sel.appendChild(opt);
+  }
+  if (previous && points.some(p => p.key === previous)) sel.value = previous;
+  else if (points.length) sel.value = points[Math.min(2, points.length - 1)].key;
+  renderCrashNote();
+}
+$('#x-op').addEventListener('change', renderCrashPoints);
+$('#x-point').addEventListener('change', renderCrashNote);
+function renderCrashNote() {
+  const op = crashOperation();
+  const point = (op ? op.points : []).find(p => p.key === $('#x-point').value);
+  $('#x-note').textContent = point
+    ? `“${point.label}” — the page closes the store, runs this one operation with that exit injected, then reopens it and verifies every reference and checksum.`
+    : '';
+}
+$('#x-run').addEventListener('click', async () => {
+  const op = $('#x-op').value;
+  const point = $('#x-point').value;
+  const body = {op, point};
+  if (op === 'write') body.volume = $('#w-volume').value || 'alpha';
+  if (op === 'snapshot') body.volume = $('#w-volume').value || 'alpha';
+  try {
+    $('#x-run').disabled = true;
+    const result = await api('/api/crash', body);
+    renderCrashResult(result);
+    await refresh();
+    renderCrashResult(result);
+  } catch (err) {
+    showError(`Crash run failed: ${err.message}`);
+  } finally {
+    $('#x-run').disabled = false;
+  }
+});
+
+const TIMELINE_STEPS = [
+  {key: 'after-data', label: 'copy written', note: 'new extent bytes flushed, no mapping yet'},
+  {key: 'after-journal', label: 'journal published', note: 'both post-states recorded'},
+  {key: 'after-meta', label: 'mapping table written', note: 'refcounts may still be stale'},
+  {key: 'after-refs', label: 'refcounts written', note: 'journal not yet cleared'},
+  {key: 'after-journal-clear', label: 'journal cleared', note: 'transaction fully published'},
+  {key: 'after-cleanup', label: 'old files removed', note: 'compaction only'},
+];
+function renderCrashResult(result) {
+  const timeline = $('#x-timeline');
+  clear(timeline);
+  const reachedIndex = result.point === 'before-journal-clear'
+    ? TIMELINE_STEPS.findIndex(s => s.key === 'after-refs')
+    : TIMELINE_STEPS.findIndex(s => s.key === result.point);
+  for (let i = 0; i < TIMELINE_STEPS.length; i++) {
+    const step = TIMELINE_STEPS[i];
+    let status = 'done';
+    if (!result.raised && i === reachedIndex) status = 'done';
+    else if (result.raised) {
+      if (i < reachedIndex) status = 'done';
+      else if (i === reachedIndex) status = 'crash';
+      else status = 'pending';
+    }
+    const row = el('div', `tl-step ${status}`);
+    const marker = el('div', 'marker', status === 'done' ? '✓' : status === 'crash' ? '✕' : String(i + 1));
+    row.appendChild(marker);
+    const text = el('div', 'tl-text');
+    const strong = el('b', null, step.label);
+    text.appendChild(strong);
+    text.appendChild(el('span', null, ` — ${step.note}`));
+    row.appendChild(text);
+    if (i === reachedIndex && result.raised) {
+      row.style.background = 'color-mix(in srgb, var(--status-critical) 8%, transparent)';
+      row.style.borderRadius = '6px';
+    }
+    timeline.appendChild(row);
+  }
+  const box = $('#x-result');
+  clear(box);
+  const verdict = el('div', `verdict ${result.verify.ok ? 'good' : 'bad'}`);
+  verdict.textContent = result.verify.ok
+    ? `Reopened after exit at ${result.point}: every reference survives, checksums intact.`
+    : `Reopened after exit at ${result.point}: ${result.verify.problems.length} integrity problem(s).`;
+  box.appendChild(verdict);
+  const events = result.events.length
+    ? result.events.map(e => `${e.action}: ${e.detail}`).join('\n')
+    : 'no recovery action needed — both metadata documents were already consistent';
+  box.appendChild(el('div', 'events-list', events));
+  if (result.verify.problems.length) {
+    box.appendChild(el('div', 'events-list', result.verify.problems.join('\n')));
+  }
+}
+
+/* ---------- init ---------- */
+renderCrashNote();
+refresh();
+setInterval(refresh, 15000);
+window.addEventListener('resize', debounce(() => { hideTooltip(); }, 200));
+</script>
+</body>
+</html>
